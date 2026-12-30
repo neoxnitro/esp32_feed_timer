@@ -38,10 +38,9 @@ PubSubClient client(espClient);
 
 // battery level
 const int BATTERY_ADC_PIN = 0;     // GPIO0 (ADC1_CH0)
-const float R1 = 85000.0;          // 100k
-const float R2 = 100000.0;         // 100k
-const float ADC_REF_VOLTAGE = 3.3; // référence ADC
-const int ADC_RESOLUTION = 4095;   // 12 bits sur ESP32
+const float R1 = 85000.0;          // pont diviseur 85k / 100k sur la sortie du TP4056
+const float R2 = 100000.0;
+const int ADC_SAMPLES = 16;        // moyenne pour reduire le bruit
 const float LOW_BATTERY_V = 3.5;
 
 // Bouton : LOW au repos, HIGH quand on appuie
@@ -52,9 +51,8 @@ const int FEED_HOUR = 7;                    // une seule alarme par jour
 const int EARLY_FEED_WINDOW_S = 3 * 3600;   // nourri dans les 3h avant : alarme du jour sautee
 const uint32_t FLASH_ON_MS = 100;           // duree d'un eclat en veille
 const uint32_t ALARM_PERIOD_MS = 2000;      // 0.5 Hz
-const uint32_t LOW_BATT_HALF_PERIOD_MS = 50; // 10 Hz
-const uint32_t LOW_BATT_BLINK_MS = 5000;     // duree de l'alerte batterie faible
-const uint32_t LOW_BATT_SLEEP_S = 30;        // veille entre deux alertes
+const uint32_t LOW_BATT_HALF_PERIOD_MS = 125;  // 4 Hz
+const uint32_t LOW_BATT_CHECK_MS = 30000;      // remesure de la batterie
 const uint32_t SYNC_HALF_PERIOD_MS = 500;   // 1 Hz
 const uint32_t SYNC_MIN_BLINK_MS = 5000;    // duree minimale du clignotement 1 Hz
 
@@ -81,11 +79,13 @@ void setupADC()
 
 float readBatteryLevel()
 {
-  // Lire la valeur de la batterie
-  int adcValue = analogRead(BATTERY_ADC_PIN);
-  float voltage = (adcValue * ADC_REF_VOLTAGE) / ADC_RESOLUTION;
-  float batteryLevel = (voltage * (R1 + R2)) / R2; // diviseur de tension
-  Serial.printf("Battery Level: %.2f V\n", batteryLevel);
+  // analogReadMilliVolts() applique la calibration d'usine de l'ADC
+  uint32_t sum = 0;
+  for (int i = 0; i < ADC_SAMPLES; i++)
+    sum += analogReadMilliVolts(BATTERY_ADC_PIN);
+  float voltage = sum / (ADC_SAMPLES * 1000.0);
+  float batteryLevel = voltage * (R1 + R2) / R2; // diviseur de tension
+  Serial.printf("Battery Level: %.2f V (ADC %.3f V)\n", batteryLevel, voltage);
   return batteryLevel;
 }
 
@@ -179,10 +179,16 @@ void syncTime()
   sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
   configTzTime("WET0WEST,M3.5.0/1,M10.5.0/2", "pool.ntp.org");
   unsigned long start = millis();
-  while (sntp_get_sync_status() != SNTP_SYNC_STATUS_COMPLETED && millis() - start < 15000)
+  // sntp_get_sync_status() ne renvoie COMPLETED qu'une fois : on memorise la reponse.
+  // 40 s laissent le temps a SNTP de reessayer (toutes les 15 s) si un paquet est perdu.
+  bool synced = false;
+  while (!synced && millis() - start < 40000)
+  {
+    synced = sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED;
     delay(100);
+  }
 
-  if (sntp_get_sync_status() != SNTP_SYNC_STATUS_COMPLETED)
+  if (!synced)
   {
     Serial.println("Failed to synchronize time (keeping the internal clock)");
     return;
@@ -339,19 +345,47 @@ bool flashOnce(uint32_t periodMs)
   return pressed || lightSleepFor(periodMs - FLASH_ON_MS);
 }
 
+void lowBatteryLoop();
+
+// Tant que le bouton est a HIGH : la LED clignote a 1 Hz, sans limite de duree
+void blinkWhilePressed()
+{
+  if (!buttonPressed())
+    return;
+  Serial.println("Button is HIGH: blinking until it goes LOW");
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  gpio_wakeup_disable((gpio_num_t)FEED_BUTTON_PIN);
+  int level = LOW;
+  uint32_t toggles = 0;
+  while (buttonPressed())
+  {
+    level = !level;
+    setLED(level);
+    Serial.flush();
+    esp_sleep_enable_timer_wakeup((uint64_t)SYNC_HALF_PERIOD_MS * 1000ULL);
+    esp_light_sleep_start();
+    if (++toggles % 60 == 0) // batterie remesuree toutes les 30 s
+    {
+      lastBatteryLevel = readBatteryLevel();
+      if (lastBatteryLevel < LOW_BATTERY_V)
+        lowBatteryLoop();
+    }
+    if (!buttonPressed())
+      delay(50); // anti-rebond au relachement
+  }
+  setLED(LOW);
+}
+
 void deepSleep(uint64_t seconds)
 {
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   gpio_wakeup_disable((gpio_num_t)FEED_BUTTON_PIN);
   setLED(LOW);
 
-  unsigned long start = millis();
-  while (buttonPressed() && millis() - start < 10000)
-    delay(20);
-
-  // bouton bloque : reveil par le timer seulement, pour ne pas boucler
-  if (!buttonPressed())
-    esp_deep_sleep_enable_gpio_wakeup(1ULL << FEED_BUTTON_PIN, ESP_GPIO_WAKEUP_GPIO_HIGH);
+  // on ne s'endort que bouton a LOW, donc le reveil par le bouton est toujours actif
+  blinkWhilePressed();
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_deep_sleep_enable_gpio_wakeup(1ULL << FEED_BUTTON_PIN, ESP_GPIO_WAKEUP_GPIO_HIGH);
   esp_sleep_enable_timer_wakeup(seconds * 1000000ULL);
   Serial.printf("Going to sleep for %.2f hours\n", seconds / 3600.0);
   Serial.flush();
@@ -390,25 +424,27 @@ void handleButton()
   }
 }
 
-// Batterie faible : 10 Hz pendant 5 s, puis veille profonde 30 s (bouton ignore).
-// Au reveil, setup() remesure la batterie. Ne retourne jamais.
-void lowBatteryAlert()
+// Batterie faible : 4 Hz en continu, en veille legere entre les bascules.
+// Le bouton est ignore. Retourne quand la batterie est rechargee.
+void lowBatteryLoop()
 {
   Serial.println("Battery level is low");
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   gpio_wakeup_disable((gpio_num_t)FEED_BUTTON_PIN);
-  esp_sleep_enable_timer_wakeup((uint64_t)LOW_BATT_HALF_PERIOD_MS * 1000ULL);
   int level = LOW;
-  for (uint32_t t = 0; t < LOW_BATT_BLINK_MS; t += LOW_BATT_HALF_PERIOD_MS)
+  while (lastBatteryLevel < LOW_BATTERY_V)
   {
-    level = !level;
-    setLED(level);
-    esp_light_sleep_start();
+    for (uint32_t t = 0; t < LOW_BATT_CHECK_MS; t += LOW_BATT_HALF_PERIOD_MS)
+    {
+      level = !level;
+      setLED(level);
+      Serial.flush();
+      esp_sleep_enable_timer_wakeup((uint64_t)LOW_BATT_HALF_PERIOD_MS * 1000ULL);
+      esp_light_sleep_start();
+    }
+    lastBatteryLevel = readBatteryLevel();
   }
   setLED(LOW);
-  esp_sleep_enable_timer_wakeup((uint64_t)LOW_BATT_SLEEP_S * 1000000ULL);
-  Serial.flush();
-  esp_deep_sleep_start();
 }
 
 void alarmLoop()
@@ -418,7 +454,7 @@ void alarmLoop()
   {
     lastBatteryLevel = readBatteryLevel();
     if (lastBatteryLevel < LOW_BATTERY_V)
-      lowBatteryAlert();
+      lowBatteryLoop();
   }
 }
 
@@ -435,7 +471,7 @@ void setup()
   setupADC();
   lastBatteryLevel = readBatteryLevel();
   if (lastBatteryLevel < LOW_BATTERY_V)
-    lowBatteryAlert();
+    lowBatteryLoop();
 
   if (lastWakeupReason == ESP_SLEEP_WAKEUP_GPIO)
   {
@@ -459,6 +495,8 @@ void setup()
 
   if (timeIsValid())
     printTime("Now", time(nullptr));
+  // rappel en fin de demarrage : la premiere mesure part avant que le port USB soit ouvert
+  Serial.printf("Battery: %.2f V\n", lastBatteryLevel);
   sleepUntilAlarm();
 }
 
