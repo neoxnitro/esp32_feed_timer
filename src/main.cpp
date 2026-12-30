@@ -3,8 +3,15 @@
 #include "time.h"
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
-#include <PubSubClient.h>
+#include <Ticker.h>
 #include "esp_sleep.h"
+#include "esp_sntp.h"
+
+#define ENABLE_MQTT 0
+
+#if ENABLE_MQTT
+#include <PubSubClient.h>
+#endif
 
 // wifi credentials file (optional)
 #if __has_include("wifi_credits.h")
@@ -12,11 +19,14 @@
 #else
 const char *ssid = "ssid_of_your_wifi";
 const char *password = "your_wifi_password";
+const char *backup_ssid = "ssid_of_your_backup_wifi";
+const char *backup_password = "your_backup_wifi_password";
 #endif
 
 #define LED_PIN GPIO_NUM_4
 #define FEED_BUTTON_PIN 3 // GPIO RTC capable
 
+#if ENABLE_MQTT
 // Configuration MQTT (ThingsBoard)
 const char *mqtt_server = "192.168.1.52";
 const int mqtt_port = 1883;
@@ -24,6 +34,7 @@ const char *mqtt_client_id = "ESP32C3_Client";
 const char *mqtt_topic = "v1/feedfish/esp32/";
 WiFiClient espClient;
 PubSubClient client(espClient);
+#endif
 
 // battery level
 const int BATTERY_ADC_PIN = 0;     // GPIO0 (ADC1_CH0)
@@ -31,23 +42,35 @@ const float R1 = 85000.0;          // 100k
 const float R2 = 100000.0;         // 100k
 const float ADC_REF_VOLTAGE = 3.3; // référence ADC
 const int ADC_RESOLUTION = 4095;   // 12 bits sur ESP32
+const float LOW_BATTERY_V = 3.5;
+
+// Bouton : LOW au repos, HIGH quand on appuie
+const int BUTTON_PRESSED = HIGH;
+
+// Alarme et clignotements
+const int FEED_HOUR = 7;                    // une seule alarme par jour
+const int EARLY_FEED_WINDOW_S = 3 * 3600;   // nourri dans les 3h avant : alarme du jour sautee
+const uint32_t FLASH_ON_MS = 100;           // duree d'un eclat en veille
+const uint32_t ALARM_PERIOD_MS = 2000;      // 0.5 Hz
+const uint32_t LOW_BATT_HALF_PERIOD_MS = 50; // 10 Hz
+const uint32_t LOW_BATT_BLINK_MS = 5000;     // duree de l'alerte batterie faible
+const uint32_t LOW_BATT_SLEEP_S = 30;        // veille entre deux alertes
+const uint32_t SYNC_HALF_PERIOD_MS = 500;   // 1 Hz
+const uint32_t SYNC_MIN_BLINK_MS = 5000;    // duree minimale du clignotement 1 Hz
 
 RTC_DATA_ATTR int bootCount = 0;
 RTC_DATA_ATTR bool wifiFailed = false;
 RTC_DATA_ATTR bool mqttFailed = false;
-RTC_DATA_ATTR bool syncTimeFailed = false;
-RTC_DATA_ATTR struct tm lastSyncTime = {0};
-RTC_DATA_ATTR esp_sleep_wakeup_cause_t lastWakeupReason = ESP_SLEEP_WAKEUP_UNDEFINED;
+RTC_DATA_ATTR time_t nextAlarm = 0;
 RTC_DATA_ATTR float lastBatteryLevel = 0.0;
-RTC_DATA_ATTR int feedButtonState = HIGH;
+RTC_DATA_ATTR esp_sleep_wakeup_cause_t lastWakeupReason = ESP_SLEEP_WAKEUP_UNDEFINED;
 
 IPAddress local_IP(192, 168, 1, 111);
 IPAddress gateway(192, 168, 1, 1);
 IPAddress subnet(255, 255, 255, 0);
 
-float getCurrentHour();
-uint64_t getSecondsToNextWake(float currentHour);
 struct tm timeinfo;
+Ticker blinkTicker;
 
 void setupADC()
 {
@@ -66,6 +89,7 @@ float readBatteryLevel()
   return batteryLevel;
 }
 
+#if ENABLE_MQTT
 void connectMQTT()
 {
   if (wifiFailed)
@@ -134,79 +158,74 @@ void sendMQTTInfo()
   }
 }
 
+#endif // ENABLE_MQTT
+
+bool timeIsValid()
+{
+  return time(nullptr) > 1700000000;
+}
+
+void printTime(const char *label, time_t t)
+{
+  struct tm tmv;
+  localtime_r(&t, &tmv);
+  Serial.printf("%s: %04d-%02d-%02d %02d:%02d:%02d\n", label, tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+}
+
 void syncTime()
 {
-  if (wifiFailed)
-  {
-    Serial.println("WiFi connection failed, cannot synchronize time");
-    syncTimeFailed = true;
-    return;
-  }
   Serial.println("Synchronizing time...");
-  configTime(0, 0, "pool.ntp.org");
-  setenv("TZ", "WET0WEST,M3.5.0/1,M10.5.0/2", 1);
-  tzset();
-  int retries = 0;
-  while (time(nullptr) < 100000 && retries++ < 200)
-    delay(500);
+  sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
+  configTzTime("WET0WEST,M3.5.0/1,M10.5.0/2", "pool.ntp.org");
+  unsigned long start = millis();
+  while (sntp_get_sync_status() != SNTP_SYNC_STATUS_COMPLETED && millis() - start < 15000)
+    delay(100);
 
-  getLocalTime(&timeinfo);
-  Serial.printf("Current time: %02d:%02d:%02d\n", timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
-
-  if (retries >= 200)
+  if (sntp_get_sync_status() != SNTP_SYNC_STATUS_COMPLETED)
   {
-    Serial.println("Failed to synchronize time");
-    syncTimeFailed = true;
+    Serial.println("Failed to synchronize time (keeping the internal clock)");
     return;
   }
-  syncTimeFailed = false;
   Serial.println("✅ Time synchronized");
+}
+
+bool tryWiFi(const char *name, const char *pass, bool staticIP)
+{
+  Serial.printf("Connecting to WiFi \"%s\"", name);
+  WiFi.disconnect();
+  delay(100);
+  if (staticIP)
+  {
+    WiFi.config(local_IP, gateway, subnet, IPAddress(8, 8, 8, 8), IPAddress(8, 8, 4, 4));
+  }
+  else
+  {
+    // retour en DHCP : le sous-reseau du WiFi de secours n'est pas connu
+    WiFi.config(IPAddress((uint32_t)0), IPAddress((uint32_t)0), IPAddress((uint32_t)0));
+  }
+  WiFi.begin(name, pass);
+  unsigned long startAttemptTime = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < 20000)
+  {
+    Serial.print(".");
+    delay(500);
+  }
+  Serial.printf(" status: %d\n", WiFi.status());
+  return WiFi.status() == WL_CONNECTED;
 }
 
 void connectToWiFi()
 {
-  WiFi.config(local_IP, gateway, subnet, IPAddress(8, 8, 8, 8), IPAddress(8, 8, 4, 4));
-  WiFi.disconnect();
-  WiFi.begin(ssid, password);
-  unsigned long startAttemptTime = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < 20000)
-  {
-    Serial.println("Connecting to WiFi...");
-    switch (WiFi.status())
-    {
-    case WL_CONNECTED:
-      Serial.println("Connected");
-      break;
-    case WL_NO_SSID_AVAIL:
-      Serial.println("SSID not available");
-      break;
-    case WL_CONNECT_FAILED:
-      Serial.println("Connection failed");
-      break;
-    case WL_IDLE_STATUS:
-      Serial.println("Idle");
-      break;
-    case WL_DISCONNECTED:
-      Serial.println("Disconnected");
-      break;
-    default:
-      Serial.println("Unknown status");
-    }
-    delay(500);
-  }
+  WiFi.mode(WIFI_STA);
+  wifiFailed = !(tryWiFi(ssid, password, true) || tryWiFi(backup_ssid, backup_password, false));
 
-  if (WiFi.status() == WL_CONNECTED)
-  {
-    Serial.println("\n✅ Connected to WiFi!");
-    WiFi.printDiag(Serial);
-    Serial.println(WiFi.localIP());
-    wifiFailed = false;
-  }
-  else
+  if (wifiFailed)
   {
     Serial.println("\n❌ Failed to connect to WiFi");
-    wifiFailed = true;
+    return;
   }
+  Serial.printf("\n✅ Connected to WiFi \"%s\", IP %s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
 }
 void disconnectFromWiFi()
 {
@@ -214,168 +233,233 @@ void disconnectFromWiFi()
   Serial.println("Disconnected from WiFi");
 }
 
-float getCurrentHour()
+void setLED(int level)
 {
-  return timeinfo.tm_hour + (timeinfo.tm_min / 60.0);
-}
-
-uint64_t getSecondsToNextWake(float currentHour)
-{
-  // Cibles : 7.0 et 19.0
-  float nextWake;
-  float delta;
-
-  if (currentHour < 7.0)
-  {
-    delta = 7.0 - currentHour;
-    nextWake = delta > 3.0 ? 7.0 : 19.0;
-  }
-  else if (currentHour < 19.0)
-  {
-    delta = 19.0 - currentHour;
-    nextWake = delta > 3.0 ? 19.0 : 7.0 + 24.0; // lendemain 7h
-  }
-  else
-  {
-    delta = (24.0 - currentHour) + 7.0;
-    nextWake = delta > 3.0 ? 7.0 + 24.0 : 19.0 + 24.0; // lendemain
-  }
-
-  float seconds = (nextWake - currentHour) * 3600.0;
-  return round(seconds);
-}
-
-void goToSleep(uint64_t seconds);
-void setLEDState(uint8_t state)
-{
-
-  gpio_set_direction(LED_PIN, GPIO_MODE_OUTPUT);
-  gpio_config_t io_conf = {};
-  io_conf.pin_bit_mask = (1ULL << LED_PIN);
-  io_conf.mode = GPIO_MODE_OUTPUT;
-  io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
-  io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
-  io_conf.intr_type = GPIO_INTR_DISABLE;
-  gpio_config(&io_conf);
-
   gpio_hold_dis(LED_PIN);
-  gpio_set_level(LED_PIN, state);
-
-  if (state == HIGH)
-  {
-    gpio_hold_en(LED_PIN);
-  }
-  else
-  {
-    gpio_hold_dis(LED_PIN);
-  }
-  Serial.printf("LED state set to: %s\n", state == HIGH ? "ON" : "OFF");
+  gpio_set_level(LED_PIN, level);
+  gpio_hold_en(LED_PIN); // garde l'etat pendant la veille
 }
 
-void goToSleep(uint64_t seconds)
+bool buttonPressed()
 {
-  esp_deep_sleep_enable_gpio_wakeup(1ULL << FEED_BUTTON_PIN, feedButtonState ? ESP_GPIO_WAKEUP_GPIO_LOW : ESP_GPIO_WAKEUP_GPIO_HIGH);
-  Serial.printf("Enabling GPIO wakeup on feed button %s", feedButtonState == HIGH ? "LOW" : "HIGH");
-  esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000ULL);
-  Serial.printf("Going to sleep for %f hours\n", (uint64_t)seconds / 3600.0);
+  return gpio_get_level((gpio_num_t)FEED_BUTTON_PIN) == BUTTON_PRESSED;
+}
+
+void setupPins()
+{
+  gpio_config_t in = {};
+  in.pin_bit_mask = 1ULL << FEED_BUTTON_PIN;
+  in.mode = GPIO_MODE_INPUT;
+  gpio_config(&in);
+
+  gpio_config_t out = {};
+  out.pin_bit_mask = 1ULL << LED_PIN;
+  out.mode = GPIO_MODE_INPUT_OUTPUT; // relu par le clignotement 1 Hz
+  gpio_config(&out);
+
+  // ne pas changer la configuration des broches pendant la veille legere
+  gpio_sleep_sel_dis(LED_PIN);
+  gpio_sleep_sel_dis((gpio_num_t)FEED_BUTTON_PIN);
+  setLED(LOW);
+}
+
+// WiFi + NTP (+ MQTT si active), avec la LED a 1 Hz si demande
+void updateTime(bool blink)
+{
+  unsigned long start = millis();
+  if (blink)
+  {
+    setLED(HIGH);
+    blinkTicker.attach_ms(SYNC_HALF_PERIOD_MS, []()
+                          { setLED(!gpio_get_level(LED_PIN)); });
+  }
+
+  connectToWiFi();
+  if (!wifiFailed)
+  {
+    syncTime();
+#if ENABLE_MQTT
+    getLocalTime(&timeinfo);
+    connectMQTT();
+    sendMQTTInfo();
+    disconnectMQTT();
+#endif
+  }
+  disconnectFromWiFi();
+  WiFi.mode(WIFI_OFF);
+
+  if (blink)
+  {
+    while (millis() - start < SYNC_MIN_BLINK_MS)
+      delay(50);
+    blinkTicker.detach();
+    setLED(LOW);
+  }
+}
+
+// Prochaine occurrence de FEED_HOUR (gere le changement d'heure)
+time_t nextFeedTime(time_t after)
+{
+  struct tm t;
+  localtime_r(&after, &t);
+  t.tm_hour = FEED_HOUR;
+  t.tm_min = 0;
+  t.tm_sec = 0;
+  t.tm_isdst = -1;
+  time_t target = mktime(&t);
+  if (target <= after)
+  {
+    t.tm_mday += 1;
+    t.tm_hour = FEED_HOUR;
+    t.tm_isdst = -1;
+    target = mktime(&t);
+  }
+  return target;
+}
+
+// Veille legere ; retourne true si le bouton est appuye
+bool lightSleepFor(uint32_t ms)
+{
+  if (buttonPressed())
+    return true;
+  Serial.flush();
+  gpio_wakeup_enable((gpio_num_t)FEED_BUTTON_PIN, GPIO_INTR_HIGH_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup((uint64_t)ms * 1000ULL);
+  esp_light_sleep_start();
+  return buttonPressed();
+}
+
+// Un eclat puis veille jusqu'a la fin de la periode
+bool flashOnce(uint32_t periodMs)
+{
+  setLED(HIGH);
+  bool pressed = lightSleepFor(FLASH_ON_MS);
+  setLED(LOW);
+  return pressed || lightSleepFor(periodMs - FLASH_ON_MS);
+}
+
+void deepSleep(uint64_t seconds)
+{
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  gpio_wakeup_disable((gpio_num_t)FEED_BUTTON_PIN);
+  setLED(LOW);
+
+  unsigned long start = millis();
+  while (buttonPressed() && millis() - start < 10000)
+    delay(20);
+
+  // bouton bloque : reveil par le timer seulement, pour ne pas boucler
+  if (!buttonPressed())
+    esp_deep_sleep_enable_gpio_wakeup(1ULL << FEED_BUTTON_PIN, ESP_GPIO_WAKEUP_GPIO_HIGH);
+  esp_sleep_enable_timer_wakeup(seconds * 1000000ULL);
+  Serial.printf("Going to sleep for %.2f hours\n", seconds / 3600.0);
   Serial.flush();
   esp_deep_sleep_start();
 }
 
-void wakeUpRaison(esp_sleep_wakeup_cause_t wakeup_reason)
+void sleepUntilAlarm()
 {
-  switch (wakeup_reason)
+  if (!timeIsValid() || nextAlarm == 0)
   {
-  case ESP_SLEEP_WAKEUP_TIMER:
-    Serial.println("Woken up by timer");
-    break;
-  case ESP_SLEEP_WAKEUP_GPIO:
-    Serial.println("Woken up by GPIO");
-    break;
-  default:
-    Serial.printf("Woken up by unknown reason: %d\n", wakeup_reason);
-    break;
+    Serial.println("Time unknown, retrying in 10 minutes");
+    nextAlarm = 0;
+    deepSleep(600);
+  }
+  printTime("Next alarm", nextAlarm);
+  long remaining = (long)(nextAlarm - time(nullptr));
+  if (remaining < 1)
+    remaining = 1;
+  // l'horloge de veille derive : on se reveille un peu avant pour resynchroniser
+  if (remaining > 600)
+    remaining = remaining * 95 / 100;
+  deepSleep(remaining);
+}
+
+// Appui sur le bouton : "le poisson est nourri"
+void handleButton()
+{
+  Serial.println("Button pressed: feeding acknowledged");
+  updateTime(true);
+  if (timeIsValid())
+  {
+    time_t now = time(nullptr);
+    nextAlarm = nextFeedTime(now);
+    if (nextAlarm - now <= EARLY_FEED_WINDOW_S)
+      nextAlarm = nextFeedTime(nextAlarm);
+  }
+}
+
+// Batterie faible : 10 Hz pendant 5 s, puis veille profonde 30 s (bouton ignore).
+// Au reveil, setup() remesure la batterie. Ne retourne jamais.
+void lowBatteryAlert()
+{
+  Serial.println("Battery level is low");
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  gpio_wakeup_disable((gpio_num_t)FEED_BUTTON_PIN);
+  esp_sleep_enable_timer_wakeup((uint64_t)LOW_BATT_HALF_PERIOD_MS * 1000ULL);
+  int level = LOW;
+  for (uint32_t t = 0; t < LOW_BATT_BLINK_MS; t += LOW_BATT_HALF_PERIOD_MS)
+  {
+    level = !level;
+    setLED(level);
+    esp_light_sleep_start();
+  }
+  setLED(LOW);
+  esp_sleep_enable_timer_wakeup((uint64_t)LOW_BATT_SLEEP_S * 1000000ULL);
+  Serial.flush();
+  esp_deep_sleep_start();
+}
+
+void alarmLoop()
+{
+  Serial.println("Feeding time! Press the button to stop");
+  while (!flashOnce(ALARM_PERIOD_MS))
+  {
+    lastBatteryLevel = readBatteryLevel();
+    if (lastBatteryLevel < LOW_BATTERY_V)
+      lowBatteryAlert();
   }
 }
 
 void setup()
 {
-  gpio_config_t io_conf = {};
-  io_conf.pin_bit_mask = 1ULL << FEED_BUTTON_PIN;
-  io_conf.mode = GPIO_MODE_INPUT;
-  io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
-  io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
-  gpio_config(&io_conf);
-  feedButtonState = gpio_get_level((gpio_num_t)FEED_BUTTON_PIN);
+  setupPins();
+  lastWakeupReason = esp_sleep_get_wakeup_cause();
+  setenv("TZ", "WET0WEST,M3.5.0/1,M10.5.0/2", 1);
+  tzset();
 
   Serial.begin(115200);
-  delay(2000);
-  ++bootCount;
-  Serial.println("Starting up...");
-  Serial.printf("Boot count: %d\n", bootCount);
-  Serial.printf("***************************************************\n");
-  Serial.printf("Last sync time: %02d:%02d:%02d\n", lastSyncTime.tm_hour, lastSyncTime.tm_min, lastSyncTime.tm_sec);
-  Serial.printf("Last wakeup reason: \n");
-  wakeUpRaison(lastWakeupReason);
-  Serial.printf("feedButtonState: %s\n", feedButtonState == HIGH ? "HIGH" : "LOW");
-  Serial.printf("***************************************************\n");
+  delay(lastWakeupReason == ESP_SLEEP_WAKEUP_UNDEFINED ? 2000 : 200);
+  Serial.printf("Boot %d, wakeup reason %d\n", ++bootCount, lastWakeupReason);
   setupADC();
   lastBatteryLevel = readBatteryLevel();
-  delay(900);
-  connectToWiFi();
-  syncTime();
-  lastSyncTime = timeinfo;
-  lastWakeupReason = esp_sleep_get_wakeup_cause();
-  connectMQTT();
-  sendMQTTInfo();
-  disconnectMQTT();
-  disconnectFromWiFi();
+  if (lastBatteryLevel < LOW_BATTERY_V)
+    lowBatteryAlert();
 
-  if (lastBatteryLevel < 3.5)
+  if (lastWakeupReason == ESP_SLEEP_WAKEUP_GPIO)
   {
-    Serial.println("Battery level is low");
-    while (readBatteryLevel() < 3.5)
+    handleButton();
+  }
+  else if (lastWakeupReason == ESP_SLEEP_WAKEUP_TIMER && nextAlarm != 0)
+  {
+    updateTime(false);
+    if (time(nullptr) >= nextAlarm - 60)
     {
-      setLEDState(HIGH);
-      delay(500);
-      setLEDState(LOW);
-      delay(500);
+      alarmLoop();
+      handleButton();
     }
   }
-
-  if (wifiFailed || syncTimeFailed)
+  else
   {
-    Serial.println("WiFi connection or time synchronization failed, going to sleep immediately");
-    goToSleep(600); // Sleep for 10 minute
-    return;
+    // mise sous tension ou reset
+    updateTime(true);
+    nextAlarm = timeIsValid() ? nextFeedTime(time(nullptr)) : 0;
   }
 
-  float hour = getCurrentHour();
-  Serial.printf("Current hour: %f\n", hour);
-
-  esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
-  switch (wakeup_reason)
-  {
-  case ESP_SLEEP_WAKEUP_TIMER:
-    Serial.println("Woken up by timer");
-    setLEDState(HIGH);
-    goToSleep(getSecondsToNextWake(hour));
-    break;
-  case ESP_SLEEP_WAKEUP_GPIO:
-    Serial.println("Woken up by GPIO");
-    setLEDState(LOW);
-    goToSleep(getSecondsToNextWake(hour));
-    break;
-
-  default:
-    Serial.printf("Woken up by unknown reason: %d\n", wakeup_reason);
-    setLEDState(HIGH);
-    delay(1000); // Keep LED on for 1 second
-    setLEDState(LOW);
-    // goToSleep(getSecondsToNextWake(hour));
-    goToSleep(20);
-    break;
-  }
+  if (timeIsValid())
+    printTime("Now", time(nullptr));
+  sleepUntilAlarm();
 }
 
 void loop() {}
